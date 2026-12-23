@@ -1,0 +1,7 @@
+# Core lightweight dependencies (safe for both local unit tests and Google Colab).
+# IMPORTANT: Never declare torch, torchaudio, torchvision, or tensorflow here so
+# Colab's native CUDA PyTorch stack is never downgraded or overwritten.
+pretty_midi>=0.2.10
+mido>=1.3.0
+numpy>=1.24.0
+PyYAML>=6.0

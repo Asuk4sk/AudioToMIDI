@@ -1,0 +1,4 @@
+# Lightweight local development & unit-test dependencies ONLY.
+# Do NOT install PyTorch, CUDA, TensorFlow, or heavy ML libraries locally.
+-r requirements.txt
+pytest>=8.0.0
