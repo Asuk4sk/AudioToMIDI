@@ -92,9 +92,20 @@ echo "[setup] Installing Stage 2 CPJKU/beat_this (--no-deps)..."
 python -m pip install -q --no-cache-dir --no-deps \
   "https://github.com/CPJKU/beat_this/archive/main.zip"
 
-# 3c. Optional Milestone 3 plugin packages (when added in later milestones)
+# 3c. Milestone 3 stem transcription plugins (pure PyTorch / ONNX Runtime; zero TensorFlow)
+# - Vocals (openvpi/GAME v1.0.3 ONNX): uses onnxruntime-gpu already installed via audio-separator[gpu]
+# - Drums (xavriley/ADTOF-pytorch): pure PyTorch; deps (torch, librosa, pretty_midi, numpy) already present
+# - Bass (CNChTu/FCPE -> torchfcpe): pure PyTorch; install local-attention under torch pin, then --no-deps
+echo "[setup] Installing Stage 3 transcription plugins (ADTOF-pytorch, torchfcpe) without modifying torch..."
+python -m pip install -q --no-cache-dir --upgrade-strategy only-if-needed \
+  -c "${TORCH_CONSTRAINTS}" \
+  local-attention
+python -m pip install -q --no-cache-dir --no-deps \
+  torchfcpe \
+  "https://github.com/xavriley/ADTOF-pytorch/archive/main.zip"
+
 if [[ -f "${REPO_ROOT}/requirements-colab-ml.txt" ]]; then
-  echo "[setup] Installing additional Milestone 3 ML packages (--no-deps)..."
+  echo "[setup] Installing optional extra ML packages (--no-deps)..."
   python -m pip install -q --no-cache-dir --no-deps -r "${REPO_ROOT}/requirements-colab-ml.txt"
 fi
 
@@ -111,10 +122,10 @@ if [[ "${PRE_TORCHAUDIO_VERSION}" != "${POST_TORCHAUDIO_VERSION}" ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 4. Mandatory Hard Self-Checks (CUDA + ffmpeg + Stage 1/2 imports)
+# 4. Mandatory Hard Self-Checks (CUDA + ffmpeg + Stage 1/2/3 imports)
 # ------------------------------------------------------------------------------
 python -c "import torch; assert torch.cuda.is_available(), 'CUDA unavailable!'"
 command -v ffmpeg >/dev/null 2>&1 || { echo "[setup] ERROR: ffmpeg unavailable!" >&2; exit 1; }
-python -c "import pretty_midi, audio_separator, beat_this; print('[setup] Core, audio_separator, and beat_this imports verified.')"
+python -c "import pretty_midi, audio_separator, beat_this, onnxruntime, adtof_pytorch, torchfcpe; print('[setup] All M1-M3 imports verified.')"
 
 echo "[setup] Self-check passed: CUDA is available (torch ${POST_TORCH_VERSION}) and ffmpeg is ready."

@@ -27,6 +27,7 @@ from core.types import (
 from stages.assembler import export_midis
 from stages.separator import resolve_stems
 from stages.tempo import extract_tempo
+from transcribers import register_default_transcribers
 
 logger = logging.getLogger(__name__)
 
@@ -214,12 +215,13 @@ def create_default_router(
     *,
     memory_cleanup_hook: Callable[[], None] | None = None,
 ) -> PipelineRouter:
-    """Create the default PipelineRouter (real stem plugins will register in Milestone 3)."""
-    return PipelineRouter(
+    """Create the default PipelineRouter populated with Vocals/Drums/Bass plugins."""
+    router = PipelineRouter(
         gpu_concurrency=config.gpu_concurrency,
         max_workers=config.max_workers,
         memory_cleanup_hook=memory_cleanup_hook,
     )
+    return register_default_transcribers(router)
 
 
 def _log_prep_summary(stem_paths: StemPaths, tempo_ctx: TempoContext) -> None:
@@ -292,6 +294,12 @@ def run_pipeline(
         tempo_ctx=tempo_ctx,
         output_dir=config.resolved_output_dir,
         quantize_mode=config.quantize,
+    )
+    note_summary = {name: len(inst.notes) for name, inst in instruments.items()}
+    logger.info(
+        "Pipeline finished! Note counts=%s, merged MIDI=%s",
+        note_summary,
+        export_result.merged_path,
     )
 
     return PipelineResult(

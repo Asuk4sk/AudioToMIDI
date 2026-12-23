@@ -69,6 +69,8 @@ def test_colab_setup_script_syntax_and_redlines() -> None:
     assert "TORCH_CONSTRAINTS" in text
     assert "audio-separator[gpu]" in text
     assert "CPJKU/beat_this" in text and "--no-deps" in text
+    assert "torchfcpe" in text
+    assert "xavriley/ADTOF-pytorch" in text
     assert "tensorflow" not in text.lower() or "never install tensorflow" in text.lower()
 
     # Ensure script and requirements never install tensorflow or reinstall torch
