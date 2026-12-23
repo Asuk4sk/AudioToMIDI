@@ -246,7 +246,24 @@ def _create_ort_session(onnx_path: Path, providers: Sequence[str]) -> Any:
     selected = [p for p in providers if p in available] or list(available)
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    return ort.InferenceSession(str(onnx_path), sess_options=opts, providers=selected)
+    try:
+        session = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=selected)
+        logger.debug("Loaded ONNX %s with providers=%s", onnx_path.name, session.get_providers())
+        return session
+    except Exception as exc:
+        if "CPUExecutionProvider" in available and selected != ["CPUExecutionProvider"]:
+            logger.warning(
+                "ONNX session for %s failed with providers=%s (%s); falling back to CPUExecutionProvider.",
+                onnx_path.name,
+                selected,
+                exc,
+            )
+            return ort.InferenceSession(
+                str(onnx_path),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+        raise
 
 
 def clean_vocal_notes(
@@ -361,7 +378,6 @@ class VocalsGameTranscriber(StemTranscriber):
             "encoder": self._session_factory(model_dir / "encoder.onnx", providers),
             "segmenter": self._session_factory(model_dir / "segmenter.onnx", providers),
             "estimator": self._session_factory(model_dir / "estimator.onnx", providers),
-            "dur2bd": self._session_factory(model_dir / "dur2bd.onnx", providers),
             "bd2dur": self._session_factory(model_dir / "bd2dur.onnx", providers),
         }
         return self._sessions
@@ -385,16 +401,12 @@ class VocalsGameTranscriber(StemTranscriber):
             {"waveform": waveform, "duration": duration},
         )
         mask_t = np.asarray(mask_t, dtype=np.bool_)
+        if mask_t.size == 0 or not np.any(mask_t):
+            return []
 
-        # 2. Convert whole-chunk known duration into initial boundary mask
-        (known_boundaries,) = sessions["dur2bd"].run(
-            None,
-            {
-                "durations": duration[:, None],  # [1, 1]
-                "maskT": mask_t,
-            },
-        )
-        known_boundaries = np.asarray(known_boundaries, dtype=np.bool_)
+        # 2. Without pre-defined word boundaries, format_boundaries([duration], T) is all-False.
+        # Constructing it directly avoids invoking dur2bd.onnx with a zero-length slice axis (N=1).
+        known_boundaries = np.zeros_like(mask_t, dtype=np.bool_)
 
         # 3. Segmenter: optional D3PM loop + optional language conditioning
         seg_sess = sessions["segmenter"]
@@ -435,6 +447,8 @@ class VocalsGameTranscriber(StemTranscriber):
             {"boundaries": boundaries, "maskT": mask_t},
         )
         mask_n = np.asarray(mask_n, dtype=np.bool_)
+        if mask_n.ndim < 2 or mask_n.shape[1] == 0 or not np.any(mask_n):
+            return []
 
         # 5. Estimator: note presence flags and floating-point semitone scores
         presence, scores = sessions["estimator"].run(

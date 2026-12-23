@@ -307,25 +307,43 @@ def _default_fcpe_infer(
             "Run scripts/colab_setup.sh in your Colab GPU environment first."
         ) from exc
 
-    n_frames = (audio.shape[0] // hop_size) + 1
+    total_frames = (audio.shape[0] // hop_size) + 1
     from transcribers._compat import torch_load_weights_only_false
 
     with torch_load_weights_only_false():
         model = spawn_bundled_infer_model(device=device)
+
+    chunk_frames = max(1, int(round(60.0 * sr / hop_size)))  # 60s chunks keep VRAM low
+    chunk_samples = chunk_frames * hop_size
+    f0_out = np.zeros(total_frames, dtype=np.float64)
+
     try:
-        tensor = torch.from_numpy(audio).float().unsqueeze(0).unsqueeze(-1).to(device)
-        with torch.inference_mode():
-            f0 = model.infer(
-                tensor,
-                sr=sr,
-                decoder_mode="local_argmax",
-                threshold=0.006,
-                f0_min=f0_min_hz,
-                f0_max=f0_max_hz,
-                interp_uv=False,
-                output_interp_target_length=n_frames,
-            )
-        return f0.squeeze().detach().cpu().numpy().astype(np.float64)
+        for start_frame in range(0, total_frames, chunk_frames):
+            end_frame = min(total_frames, start_frame + chunk_frames)
+            expected_len = end_frame - start_frame
+            s0 = start_frame * hop_size
+            s1 = min(audio.shape[0], s0 + expected_len * hop_size)
+            seg = audio[s0:s1]
+            if seg.size < hop_size:
+                continue
+            tensor = torch.from_numpy(seg).float().unsqueeze(0).unsqueeze(-1).to(device)
+            with torch.inference_mode():
+                # Pass f0_max=None so torchfcpe does not clamp >400 Hz harmonics to 400 Hz;
+                # strict [30, 400] Hz rejection is enforced in segment_bass_f0_to_notes().
+                chunk_f0 = model.infer(
+                    tensor,
+                    sr=sr,
+                    decoder_mode="local_argmax",
+                    threshold=0.006,
+                    f0_min=f0_min_hz,
+                    f0_max=None,
+                    interp_uv=False,
+                    output_interp_target_length=expected_len,
+                )
+            arr = chunk_f0.reshape(-1).detach().cpu().numpy().astype(np.float64)
+            copy_len = min(expected_len, arr.size)
+            f0_out[start_frame : start_frame + copy_len] = arr[:copy_len]
+        return f0_out
     finally:
         del model
 

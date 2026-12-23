@@ -317,7 +317,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     config = parse_args(argv)
-    run_pipeline(config)
+    try:
+        run_pipeline(config)
+    except Exception:
+        logger.exception("AudioToMIDI pipeline failed")
+        raise
     return 0
 
 
