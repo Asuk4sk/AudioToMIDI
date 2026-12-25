@@ -49,12 +49,12 @@ class RawVocalNote:
     velocity: int = 96
 
 
-def _find_game_bundle_dir(base_dir: Path) -> Path | None:
+def _find_game_bundle_dir(base_dir: Path, *, recursive: bool = True) -> Path | None:
     """Locate the directory containing GAME's config.json and 5 ONNX files."""
     if all((base_dir / name).is_file() for name in REQUIRED_GAME_FILES):
         return base_dir
-    if base_dir.is_dir():
-        for candidate in base_dir.rglob("config.json"):
+    if recursive and base_dir.is_dir():
+        for candidate in sorted(base_dir.rglob("config.json")):
             parent = candidate.parent
             if all((parent / name).is_file() for name in REQUIRED_GAME_FILES):
                 return parent
@@ -65,23 +65,34 @@ def ensure_game_onnx_model(
     game_model_dir: Path,
     *,
     variant: str = "large",
+    explicit_model_dir: Path | None = None,
     download_fn: Callable[[str, Path], None] | None = None,
 ) -> Path:
-    """Ensure the GAME v1.0.3 ONNX bundle is cached inside Google Drive ``models/game/``."""
+    """Ensure the GAME v1.0.3 ONNX bundle is cached inside Google Drive ``models/game/``.
+
+    When ``explicit_model_dir`` is given, loads strictly from that user-specified path
+    without falling back to downloads. Otherwise searches strictly inside the requested
+    variant directory ``models/game/GAME-1.0.3-{variant}-onnx`` so flat or sibling models
+    of a different variant are never misidentified.
+    """
+    if explicit_model_dir is not None:
+        resolved = _find_game_bundle_dir(Path(explicit_model_dir), recursive=True)
+        if resolved is None:
+            raise FileNotFoundError(
+                f"Explicit GAME ONNX model directory {explicit_model_dir} is missing "
+                f"required files: {REQUIRED_GAME_FILES}"
+            )
+        return resolved
+
     if variant not in GAME_RELEASE_URLS:
         raise ValueError(
             f"Unsupported GAME variant {variant!r}. Choose from {tuple(GAME_RELEASE_URLS)}."
         )
 
     bundle_root = Path(game_model_dir) / f"GAME-1.0.3-{variant}-onnx"
-    existing = _find_game_bundle_dir(bundle_root)
+    existing = _find_game_bundle_dir(bundle_root, recursive=True)
     if existing is not None:
         return existing
-
-    # Also check if user manually placed ONNX files directly inside models/game/
-    direct = _find_game_bundle_dir(Path(game_model_dir))
-    if direct is not None:
-        return direct
 
     bundle_root.mkdir(parents=True, exist_ok=True)
     url = GAME_RELEASE_URLS[variant]
@@ -246,6 +257,7 @@ def _create_ort_session(onnx_path: Path, providers: Sequence[str]) -> Any:
     selected = [p for p in providers if p in available] or list(available)
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.log_severity_level = 3  # Suppress benign CUDA memcpy info/warning spam
     try:
         session = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=selected)
         logger.debug("Loaded ONNX %s with providers=%s", onnx_path.name, session.get_providers())
@@ -320,6 +332,7 @@ class VocalsGameTranscriber(StemTranscriber):
         self,
         *,
         variant: str = "large",
+        model_dir: Path | None = None,
         d3pm_nsteps: int = 8,
         seg_threshold: float = 0.2,
         seg_radius: int = 2,
@@ -331,6 +344,7 @@ class VocalsGameTranscriber(StemTranscriber):
         model_ensurer: Callable[[Path, str], Path] | None = None,
     ) -> None:
         self.variant = variant
+        self.model_dir = Path(model_dir) if model_dir is not None else None
         self.d3pm_nsteps = max(1, int(d3pm_nsteps))
         self.seg_threshold = float(seg_threshold)
         self.seg_radius = int(seg_radius)
@@ -345,7 +359,11 @@ class VocalsGameTranscriber(StemTranscriber):
     def _ensure_model(self, config: PipelineConfig) -> Path:
         if self._model_ensurer is not None:
             return self._model_ensurer(config.model_paths.game, self.variant)
-        return ensure_game_onnx_model(config.model_paths.game, variant=self.variant)
+        return ensure_game_onnx_model(
+            config.model_paths.game,
+            variant=self.variant,
+            explicit_model_dir=self.model_dir,
+        )
 
     def preprocess(
         self,

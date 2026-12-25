@@ -208,6 +208,15 @@ class PipelineRouter:
             )
         return instrument
 
+    def validate_targets(self, targets: tuple[str, ...] | list[str]) -> None:
+        """Fail fast if any requested target has no registered transcriber."""
+        missing = [t for t in targets if t not in self._registry]
+        if missing:
+            raise KeyError(
+                f"Missing transcribers for targets {missing!r}. "
+                f"Registered targets: {self.registered_targets}"
+            )
+
     def run(
         self,
         stem_paths: StemPaths,
@@ -216,12 +225,7 @@ class PipelineRouter:
     ) -> dict[str, pretty_midi.Instrument]:
         """Fan out requested targets via ThreadPoolExecutor with GPU semaphore mutual exclusion."""
         targets = config.targets
-        missing = [t for t in targets if t not in self._registry]
-        if missing:
-            raise KeyError(
-                f"Missing transcribers for targets {missing!r}. "
-                f"Registered targets: {self.registered_targets}"
-            )
+        self.validate_targets(targets)
 
         if not targets:
             return {}

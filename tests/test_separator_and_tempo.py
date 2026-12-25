@@ -23,7 +23,12 @@ from stages.tempo import (
 )
 
 
-def _make_fake_separator_cls(events: list[dict[str, Any]]) -> type[Any]:
+def _make_fake_separator_cls(
+    events: list[dict[str, Any]],
+    *,
+    secondary_first: bool = False,
+    fail_on_demucs: bool = False,
+) -> type[Any]:
     """Build a fake audio_separator.Separator class mimicking UVR output filenames."""
 
     class FakeSeparator:
@@ -61,6 +66,8 @@ def _make_fake_separator_cls(events: list[dict[str, Any]]) -> type[Any]:
                     (f"{stem_base}_(Vocals)_karaoke.wav", b"KARAOKE_LEAD_VOCALS"),
                     (f"{stem_base}_(Instrumental)_karaoke.wav", b"KARAOKE_BACKING"),
                 ]
+                if secondary_first:
+                    specs.reverse()
             elif "roformer" in self.model_filename.lower():
                 specs = [
                     (f"{stem_base}_(Vocals)_bs_roformer.wav", b"BS_ROFORMER_VOCALS"),
@@ -69,7 +76,11 @@ def _make_fake_separator_cls(events: list[dict[str, Any]]) -> type[Any]:
                         b"BS_ROFORMER_INSTRUMENTAL",
                     ),
                 ]
+                if secondary_first:
+                    specs.reverse()
             elif "htdemucs" in self.model_filename.lower():
+                if fail_on_demucs:
+                    raise RuntimeError("Simulated htdemucs_ft Stage 1b failure")
                 specs = [
                     (f"{stem_base}_(Vocals)_htdemucs_ft.wav", b"DEMUCS_RESIDUAL_VOCALS"),
                     (f"{stem_base}_(Drums)_htdemucs_ft.wav", b"DEMUCS_DRUMS"),
@@ -121,9 +132,10 @@ def test_cascade_separation_two_stage_and_unicode_filename(tmp_path: Path) -> No
     assert events[0]["model_file_dir"] == drive_root / "models" / "audio_separator"
     assert events[0]["input_audio"] == input_file
 
-    # Stage 1b must run on vocal-stripped instrumental.wav, NOT original input
+    # Stage 1b must run on vocal-stripped staged instrumental.wav, NOT original input
     assert events[1]["model_filename"] == cfg.demucs_model
-    assert events[1]["input_audio"] == stems.instrumental
+    assert events[1]["input_audio"].name == "instrumental.wav"
+    assert events[1]["input_audio"] != input_file
 
     # All 5 stems exist, non-empty, and vocals are from BS-RoFormer (not htdemucs residual)
     assert stems.all_exist_and_non_empty()
@@ -170,8 +182,8 @@ def test_cascade_separation_with_karaoke_runs_three_passes(tmp_path: Path) -> No
         cfg.karaoke_model,
         cfg.demucs_model,
     ]
-    assert events[1]["input_audio"] == stems.vocals
-    assert events[2]["input_audio"] == stems.instrumental
+    assert events[1]["input_audio"].name == "vocals.wav"
+    assert events[2]["input_audio"].name == "instrumental.wav"
 
     # Lead vocals replaced by karaoke pass, original instrumental preserved
     assert stems.vocals.read_bytes() == b"KARAOKE_LEAD_VOCALS"
@@ -382,3 +394,203 @@ def test_main_prep_only_mode_completes_stage1_and_stage2_without_transcribers(
     res2 = run_pipeline(cfg_skip, separator_fn=mock_sep, tempo_fn=mock_tempo)
     assert sep_calls == 1
     assert res2.tempo_context.bpm == 150.0
+
+
+@pytest.mark.parametrize("secondary_first", [False, True])
+def test_karaoke_preserves_lead_vocals_regardless_of_stem_order(
+    tmp_path: Path,
+    secondary_first: bool,
+) -> None:
+    """Regression test for P1 #1: secondary (Instrumental) listed before (Vocals)."""
+    drive_root = tmp_path / "AudioToMidi"
+    input_file = drive_root / "input" / "duet.flac"
+    input_file.parent.mkdir(parents=True, exist_ok=True)
+    input_file.write_bytes(b"fLaC_duet")
+
+    cfg = PipelineConfig(input_path=input_file, drive_root=drive_root, karaoke=True)
+    cfg.ensure_workspace_dirs()
+
+    events: list[dict[str, Any]] = []
+    stems = run_cascade_separation(
+        cfg,
+        separator_cls=_make_fake_separator_cls(events, secondary_first=secondary_first),
+    )
+
+    assert stems.vocals.read_bytes() == b"KARAOKE_LEAD_VOCALS"
+    assert stems.instrumental.read_bytes() == b"BS_ROFORMER_INSTRUMENTAL"
+    assert classify_stem_filename(Path("vocals_(Instrumental)_karaoke.wav"), ("vocals",)) is None
+
+
+def test_stage1b_failure_preserves_previous_cache_atomically(tmp_path: Path) -> None:
+    """Regression test for P1 #3: mid-separation failure must not leave mixed old/new stems."""
+    drive_root = tmp_path / "AudioToMidi"
+    input_file = drive_root / "input" / "atomic_song.flac"
+    input_file.parent.mkdir(parents=True, exist_ok=True)
+    input_file.write_bytes(b"fLaC_v1")
+
+    cfg = PipelineConfig(input_path=input_file, drive_root=drive_root)
+    cfg.ensure_workspace_dirs()
+
+    # Populate a valid previous batch in cache_dir
+    prev_stems = StemPaths.from_cache_dir(cfg.resolved_cache_dir)
+    for stem_name, path in prev_stems.as_dict().items():
+        path.write_bytes(f"OLD_BATCH_{stem_name}".encode())
+
+    # Force re-separation where Stage 1a succeeds but Stage 1b fails
+    with pytest.raises(RuntimeError, match="Simulated htdemucs_ft Stage 1b failure"):
+        run_cascade_separation(
+            cfg,
+            separator_cls=_make_fake_separator_cls([], fail_on_demucs=True),
+        )
+
+    # Every stem in cache_dir must still belong to the previous batch (zero mixing!)
+    for stem_name, path in prev_stems.as_dict().items():
+        assert path.read_bytes() == f"OLD_BATCH_{stem_name}".encode()
+    assert not (cfg.resolved_cache_dir / "_tmp_separation").exists()
+
+
+def test_auto_cache_validates_source_fingerprint_and_separation_params(tmp_path: Path) -> None:
+    """Regression test for P2 #6: invalidate auto-reuse when input audio or karaoke flag changes."""
+    from stages.separator import resolve_stems
+
+    drive_root = tmp_path / "AudioToMidi"
+    input_file = drive_root / "input" / "same_name.flac"
+    input_file.parent.mkdir(parents=True, exist_ok=True)
+    input_file.write_bytes(b"AUDIO_VERSION_ONE_CONTENT")
+
+    sep_runs: list[tuple[bytes, bool]] = []
+
+    def fake_sep(c: PipelineConfig) -> StemPaths:
+        sep_runs.append((c.input_path.read_bytes(), c.karaoke))
+        stems = StemPaths.from_cache_dir(c.resolved_cache_dir)
+        for name, p in stems.as_dict().items():
+            tag = b"KARAOKE" if c.karaoke else b"STD"
+            p.write_bytes(tag + b"_" + c.input_path.read_bytes() + b"_" + name.encode())
+        return stems
+
+    # 1. Initial run populates stems + cache_meta.json
+    cfg1 = PipelineConfig(input_path=input_file, drive_root=drive_root, karaoke=False)
+    cfg1.ensure_workspace_dirs()
+    stems1 = resolve_stems(cfg1, separator_fn=fake_sep)
+    assert len(sep_runs) == 1
+    assert stems1.vocals.read_bytes().startswith(b"STD_AUDIO_VERSION_ONE")
+
+    # 2. Same input + same params -> verified cache hit (no re-separation)
+    resolve_stems(cfg1, separator_fn=fake_sep)
+    assert len(sep_runs) == 1
+
+    # 3. Enabling --karaoke invalidates auto-reuse and re-separates
+    cfg_karaoke = PipelineConfig(input_path=input_file, drive_root=drive_root, karaoke=True)
+    stems_k = resolve_stems(cfg_karaoke, separator_fn=fake_sep)
+    assert len(sep_runs) == 2
+    assert stems_k.vocals.read_bytes().startswith(b"KARAOKE_AUDIO_VERSION_ONE")
+
+    # 4. Replacing source file with different audio content under same filename invalidates cache
+    input_file.write_bytes(b"AUDIO_VERSION_TWO_COMPLETELY_DIFFERENT")
+    stems_v2 = resolve_stems(cfg_karaoke, separator_fn=fake_sep)
+    assert len(sep_runs) == 3
+    assert stems_v2.vocals.read_bytes().startswith(b"KARAOKE_AUDIO_VERSION_TWO")
+
+    # 5. Explicit --skip-sep still works on legacy caches without cache_meta.json
+    (cfg_karaoke.resolved_cache_dir / "cache_meta.json").unlink()
+    cfg_skip = PipelineConfig(
+        input_path=input_file,
+        drive_root=drive_root,
+        karaoke=False,
+        skip_sep=True,
+    )
+    resolve_stems(cfg_skip, separator_fn=fake_sep)
+    assert len(sep_runs) == 3
+
+
+@pytest.mark.parametrize(
+    "filename,secondary_first",
+    [
+        ("demo (Instrumental).flac", False),
+        ("demo (Instrumental).flac", True),
+        ("demo (Vocals).flac", False),
+        ("demo (Vocals).flac", True),
+    ],
+)
+def test_song_title_with_parenthesized_stem_tags_maps_correctly(
+    tmp_path: Path,
+    filename: str,
+    secondary_first: bool,
+) -> None:
+    """Regression test for P1 #1 follow-up: song title containing (Instrumental) or (Vocals)."""
+    drive_root = tmp_path / "AudioToMidi"
+    input_file = drive_root / "input" / filename
+    input_file.parent.mkdir(parents=True, exist_ok=True)
+    input_file.write_bytes(b"fLaC_parenthesized_title")
+
+    cfg = PipelineConfig(input_path=input_file, drive_root=drive_root, karaoke=True)
+    cfg.ensure_workspace_dirs()
+
+    stems = run_cascade_separation(
+        cfg,
+        separator_cls=_make_fake_separator_cls([], secondary_first=secondary_first),
+    )
+
+    assert stems.vocals.read_bytes() == b"KARAOKE_LEAD_VOCALS"
+    assert stems.instrumental.read_bytes() == b"BS_ROFORMER_INSTRUMENTAL"
+    assert stems.drums.read_bytes() == b"DEMUCS_DRUMS"
+    assert stems.bass.read_bytes() == b"DEMUCS_BASS"
+    assert stems.other.read_bytes() == b"DEMUCS_OTHER"
+
+    # Also verify standalone classify_stem_filename without source_stem picks the rightmost tag
+    assert (
+        classify_stem_filename(
+            Path("demo (Instrumental)_(Vocals)_bs_roformer.wav"),
+            ("instrumental", "vocals"),
+        )
+        == "vocals"
+    )
+    assert (
+        classify_stem_filename(
+            Path("demo (Vocals)_(Instrumental)_bs_roformer.wav"),
+            ("instrumental", "vocals"),
+        )
+        == "instrumental"
+    )
+
+
+def test_full_file_fingerprint_detects_single_byte_change_outside_sample_windows(
+    tmp_path: Path,
+) -> None:
+    """Regression test for P2 #6 follow-up: 1-byte mutation in middle of same-size 480 KB file."""
+    from stages.separator import resolve_stems
+
+    drive_root = tmp_path / "AudioToMidi"
+    input_file = drive_root / "input" / "large_same_size.flac"
+    input_file.parent.mkdir(parents=True, exist_ok=True)
+
+    payload = bytearray(b"A" * 480_000)
+    input_file.write_bytes(payload)
+
+    sep_calls = 0
+
+    def fake_sep(c: PipelineConfig) -> StemPaths:
+        nonlocal sep_calls
+        sep_calls += 1
+        stems = StemPaths.from_cache_dir(c.resolved_cache_dir)
+        for p in stems.as_dict().values():
+            p.write_bytes(f"run_{sep_calls}".encode())
+        return stems
+
+    cfg = PipelineConfig(input_path=input_file, drive_root=drive_root)
+    cfg.ensure_workspace_dirs()
+
+    resolve_stems(cfg, separator_fn=fake_sep)
+    assert sep_calls == 1
+
+    # Unmodified file hits cache
+    resolve_stems(cfg, separator_fn=fake_sep)
+    assert sep_calls == 1
+
+    # Flip 1 byte outside head/mid/tail 64 KB windows while keeping identical 480,000 byte size
+    payload[150_000] = ord("B")
+    input_file.write_bytes(payload)
+    assert input_file.stat().st_size == 480_000
+
+    resolve_stems(cfg, separator_fn=fake_sep)
+    assert sep_calls == 2

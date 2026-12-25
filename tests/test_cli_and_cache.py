@@ -306,3 +306,32 @@ def test_tempo_stage_refuses_vocals_only_audio(tmp_path: Path) -> None:
             cfg,
             tempo_fn=lambda p, c: TempoContext(bpm=120.0),
         )
+
+
+def test_unregistered_target_fails_fast_before_stage1_separation(tmp_path: Path) -> None:
+    """Regression test for P2 #9: --targets other must fail before running Stage 1/2."""
+    drive_root = tmp_path / "AudioToMidi"
+    cfg = PipelineConfig(
+        input_path=drive_root / "input" / "song.flac",
+        drive_root=drive_root,
+        targets=("other",),
+    )
+
+    sep_called = False
+    tempo_called = False
+
+    def fail_sep(c: PipelineConfig) -> StemPaths:
+        nonlocal sep_called
+        sep_called = True
+        raise AssertionError("Stage 1 separator must not run when target plugin is missing")
+
+    def fail_tempo(p: Path, c: PipelineConfig) -> TempoContext:
+        nonlocal tempo_called
+        tempo_called = True
+        raise AssertionError("Stage 2 tempo must not run when target plugin is missing")
+
+    with pytest.raises(KeyError, match="other"):
+        run_pipeline(cfg, separator_fn=fail_sep, tempo_fn=fail_tempo)
+
+    assert sep_called is False
+    assert tempo_called is False

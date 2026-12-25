@@ -485,3 +485,157 @@ def test_full_pipeline_with_milestone3_plugins_exports_valid_type1_midi(tmp_path
     assert all(BASS_MIN_MIDI_PITCH <= n.pitch <= BASS_MAX_MIDI_PITCH for n in by_name["bass"].notes)
     assert by_name["drums"].is_drum is True
     assert {n.pitch for n in by_name["drums"].notes}.issubset(VALID_GM_DRUM_PITCHES)
+
+
+def test_vocals_game_cache_never_returns_wrong_variant(tmp_path: Path) -> None:
+    """Regression test for P2 #11: requesting 'large' must not return cached 'small'."""
+    game_dir = tmp_path / "AudioToMidi" / "models" / "game"
+    small_dir = game_dir / "GAME-1.0.3-small-onnx" / "GAME-1.0.3-small-onnx"
+    small_dir.mkdir(parents=True)
+    (small_dir / "config.json").write_text(json.dumps({"samplerate": 44100}), encoding="utf-8")
+    for fname in REQUIRED_GAME_FILES:
+        if fname != "config.json":
+            (small_dir / fname).write_bytes(b"small-onnx")
+
+    downloaded_urls: list[str] = []
+
+    def fake_download(url: str, dst_zip: Path) -> None:
+        downloaded_urls.append(url)
+        with zipfile.ZipFile(dst_zip, "w") as zf:
+            zf.writestr("GAME-1.0.3-large-onnx/config.json", json.dumps({"samplerate": 44100}))
+            for fname in REQUIRED_GAME_FILES:
+                if fname != "config.json":
+                    zf.writestr(f"GAME-1.0.3-large-onnx/{fname}", b"large-onnx")
+
+    resolved = ensure_game_onnx_model(game_dir, variant="large", download_fn=fake_download)
+    assert len(downloaded_urls) == 1
+    assert "GAME-1.0.3-large-onnx.zip" in downloaded_urls[0]
+    assert "large" in str(resolved)
+    assert resolved != small_dir
+
+
+def test_vocals_game_cache_never_reuses_flat_root_without_explicit_dir(tmp_path: Path) -> None:
+    """Regression test for P2 #11 follow-up: flat model files in models/game/ are not silently reused."""
+    game_dir = tmp_path / "AudioToMidi" / "models" / "game"
+    game_dir.mkdir(parents=True)
+    # Simulate user placing 'small' model files directly flat in models/game/
+    (game_dir / "config.json").write_text(json.dumps({"samplerate": 44100}), encoding="utf-8")
+    for fname in REQUIRED_GAME_FILES:
+        if fname != "config.json":
+            (game_dir / fname).write_bytes(b"flat-small-onnx")
+
+    downloaded_urls: list[str] = []
+
+    def fake_download(url: str, dst_zip: Path) -> None:
+        downloaded_urls.append(url)
+        with zipfile.ZipFile(dst_zip, "w") as zf:
+            zf.writestr("GAME-1.0.3-large-onnx/config.json", json.dumps({"samplerate": 44100}))
+            for fname in REQUIRED_GAME_FILES:
+                if fname != "config.json":
+                    zf.writestr(f"GAME-1.0.3-large-onnx/{fname}", b"large-onnx")
+
+    # Default variant lookup must ignore unverified flat files and download 'large'
+    resolved = ensure_game_onnx_model(game_dir, variant="large", download_fn=fake_download)
+    assert len(downloaded_urls) == 1
+    assert resolved != game_dir
+    assert "GAME-1.0.3-large-onnx" in str(resolved)
+
+    # Explicit model_dir opt-in uses the flat directory without downloading
+    explicit = ensure_game_onnx_model(
+        game_dir,
+        variant="large",
+        explicit_model_dir=game_dir,
+        download_fn=fake_download,
+    )
+    assert explicit == game_dir
+    assert len(downloaded_urls) == 1
+
+    # Explicit model_dir missing required files raises FileNotFoundError
+    with pytest.raises(FileNotFoundError, match="missing required files"):
+        ensure_game_onnx_model(
+            game_dir,
+            variant="large",
+            explicit_model_dir=tmp_path / "nonexistent_game_dir",
+        )
+
+
+def test_drums_adtof_raises_when_weights_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for P2 #7: missing ADTOF weights must fail fast instead of running."""
+    from transcribers.drums_adtof import _default_infer_activations
+
+    model_called = False
+
+    class FakeModel:
+        def eval(self) -> None:
+            return None
+
+        def to(self, device: str) -> None:
+            return None
+
+        def __call__(self, x: Any) -> Any:
+            nonlocal model_called
+            model_called = True
+            return x
+
+    fake_torch = types.ModuleType("torch")
+    fake_adtof = types.ModuleType("adtof_pytorch")
+    fake_adtof.calculate_n_bins = lambda: 84  # type: ignore[attr-defined]
+    fake_adtof.create_frame_rnn_model = lambda n: FakeModel()  # type: ignore[attr-defined]
+    fake_adtof.get_default_weights_path = lambda: str(tmp_path / "missing_default.pth")  # type: ignore[attr-defined]
+    fake_adtof.load_pytorch_weights = lambda m, p, strict=False: m  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "adtof_pytorch", fake_adtof)
+
+    # 1. Missing default weights
+    with pytest.raises(FileNotFoundError, match="missing_default.pth"):
+        _default_infer_activations(np.zeros((1, 10, 84)), "cpu", None)
+
+    # 2. Missing explicit custom weights path
+    explicit_missing = tmp_path / "custom_missing.pth"
+    with pytest.raises(FileNotFoundError, match="custom_missing.pth"):
+        _default_infer_activations(np.zeros((1, 10, 84)), "cpu", explicit_missing)
+
+    assert model_called is False
+
+
+def test_torch_load_compat_is_thread_safe_under_interleaving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for P2 #12: concurrent threads cannot leak patched torch.load."""
+    import threading
+    import time
+
+    def original_load(path: str, **kwargs: Any) -> dict[str, Any]:
+        return {"path": path, "weights_only": kwargs.get("weights_only")}
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.load = original_load  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    results: list[dict[str, Any]] = []
+    errors: list[BaseException] = []
+
+    def worker(tag: str) -> None:
+        try:
+            for i in range(5):
+                with torch_load_weights_only_false():
+                    time.sleep(0.005)
+                    res = fake_torch.load(f"{tag}-{i}.pth")  # type: ignore[attr-defined]
+                    results.append(res)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(f"t{k}",)) for k in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert errors == []
+    assert len(results) == 20
+    assert all(r["weights_only"] is False for r in results)
+    assert fake_torch.load is original_load  # type: ignore[attr-defined]

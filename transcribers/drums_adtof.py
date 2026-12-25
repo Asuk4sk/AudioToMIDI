@@ -201,11 +201,18 @@ def _default_infer_activations(features: Any, device: str, weights_path: Path | 
     if resolved_weights is None:
         default_w = get_default_weights_path()
         resolved_weights = Path(default_w) if default_w else None
-    if resolved_weights is not None and resolved_weights.exists():
-        from transcribers._compat import torch_load_weights_only_false
 
-        with torch_load_weights_only_false():
-            model = load_pytorch_weights(model, str(resolved_weights), strict=False)
+    if resolved_weights is None or not resolved_weights.is_file():
+        raise FileNotFoundError(
+            "ADTOF-pytorch model weights not found "
+            f"(searched path: {str(resolved_weights) if resolved_weights is not None else '<default package data unavailable>'}). "
+            "Refusing to run drum transcription with uninitialized weights."
+        )
+
+    from transcribers._compat import torch_load_weights_only_false
+
+    with torch_load_weights_only_false():
+        model = load_pytorch_weights(model, str(resolved_weights), strict=False)
 
     model.to(device)
     try:

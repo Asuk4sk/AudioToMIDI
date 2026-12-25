@@ -14,6 +14,66 @@ from core.types import QUANTIZE_MODES, ExportResult, TempoContext
 logger = logging.getLogger(__name__)
 
 _MIN_NOTE_DURATION_SEC = 0.03
+_MONOPHONIC_STEMS = frozenset({"bass", "vocals"})
+_ONSET_COLLISION_EPS_SEC = 1e-6
+_DURATION_EPS_SEC = 1e-6
+
+
+def _enforce_monophonic_after_quantize(
+    notes: Sequence[pretty_midi.Note],
+    *,
+    min_duration_sec: float = _MIN_NOTE_DURATION_SEC,
+) -> list[pretty_midi.Note]:
+    """Re-enforce strict monophony after quantization.
+
+    - If two notes snap to the same onset (within 1us), keep the stronger note
+      (higher velocity, tie-breaking by longer duration).
+    - If an earlier note's tail extends past the next note's onset, trim its end
+      and drop it if the remaining duration falls below ``min_duration_sec`` (with
+      a 1us floating-point tolerance so exact boundary durations like ``2.03 - 2.0``
+      are never falsely dropped).
+    """
+    ordered = sorted(
+        notes,
+        key=lambda n: (n.start, -n.velocity, -(n.end - n.start), n.pitch),
+    )
+    min_dur_threshold = min_duration_sec - _DURATION_EPS_SEC
+    cleaned: list[pretty_midi.Note] = []
+    for note in ordered:
+        if (note.end - note.start) < min_dur_threshold:
+            continue
+        if cleaned:
+            prev = cleaned[-1]
+            if abs(note.start - prev.start) <= _ONSET_COLLISION_EPS_SEC:
+                # Same quantized onset: already ordered by highest velocity / longest duration first.
+                continue
+            if note.start < prev.end:
+                prev.end = note.start
+                if (prev.end - prev.start) < min_dur_threshold:
+                    cleaned.pop()
+        cleaned.append(note)
+    return cleaned
+
+
+def _deduplicate_drum_hits(notes: Sequence[pretty_midi.Note]) -> list[pretty_midi.Note]:
+    """Merge identical-pitch drum hits that snap to the same quantized onset."""
+    ordered = sorted(notes, key=lambda n: (n.start, n.pitch, -n.velocity))
+    last_by_pitch: dict[int, pretty_midi.Note] = {}
+    cleaned: list[pretty_midi.Note] = []
+
+    for note in ordered:
+        prev = last_by_pitch.get(note.pitch)
+        if prev is not None and abs(note.start - prev.start) <= _ONSET_COLLISION_EPS_SEC:
+            prev.velocity = max(prev.velocity, note.velocity)
+            prev.end = max(prev.end, note.end)
+            continue
+        if prev is not None and note.start < prev.end:
+            prev.end = max(prev.start + 0.01, note.start)
+        cleaned.append(note)
+        last_by_pitch[note.pitch] = note
+
+    cleaned.sort(key=lambda n: (n.start, n.pitch))
+    return cleaned
 
 
 def clone_instrument(
@@ -164,7 +224,15 @@ def quantize_instrument(
         note.start = new_start
         note.end = new_end
 
-    cloned.notes.sort(key=lambda n: (n.start, n.pitch))
+    if cloned.is_drum:
+        cloned.notes = _deduplicate_drum_hits(cloned.notes)
+    elif stem_name in _MONOPHONIC_STEMS:
+        cloned.notes = _enforce_monophonic_after_quantize(
+            cloned.notes,
+            min_duration_sec=_MIN_NOTE_DURATION_SEC,
+        )
+    else:
+        cloned.notes.sort(key=lambda n: (n.start, n.pitch))
     return cloned
 
 

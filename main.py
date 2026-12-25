@@ -100,7 +100,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=list(DEFAULT_TARGETS),
         help=(
             "Target stems to transcribe, space- or comma-separated "
-            f"(default: {' '.join(DEFAULT_TARGETS)}; supported: {', '.join(SUPPORTED_TARGETS)})."
+            f"(default built-in plugins: {' '.join(DEFAULT_TARGETS)}; "
+            "'other' is reserved for custom plugins)."
         ),
     )
     parser.add_argument(
@@ -252,6 +253,15 @@ def run_pipeline(
     memory_cleanup_hook: Callable[[], None] | None = None,
 ) -> PipelineResult:
     """Execute the Audio-to-MIDI pipeline (Stages 1–2 with --prep-only, or all 4 stages)."""
+    active_router: PipelineRouter | None = None
+    if not config.prep_only:
+        active_router = router or create_default_router(
+            config,
+            memory_cleanup_hook=memory_cleanup_hook,
+        )
+        # Fail fast before burning GPU time on Stage 1/2 if a target has no plugin.
+        active_router.validate_targets(config.targets)
+
     prepare_workspace(config)
 
     # Stage 1: Two-stage cascade separation (or 5-stem cache reuse) + GPU cleanup
@@ -282,10 +292,7 @@ def run_pipeline(
         )
 
     # Stage 3: On-demand parallel fan-out via PipelineRouter with GPU Semaphore
-    active_router = router or create_default_router(
-        config,
-        memory_cleanup_hook=memory_cleanup_hook,
-    )
+    assert active_router is not None
     instruments = active_router.run(stem_paths, tempo_ctx, config)
 
     # Stage 4: Tempo mapping, differential quantization, single-track & Type-1 merged MIDI export
